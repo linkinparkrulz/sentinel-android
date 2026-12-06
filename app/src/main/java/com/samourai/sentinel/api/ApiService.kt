@@ -80,6 +80,13 @@ open class ApiService {
     /** See [rescanPubKey] - a cold import on a busy Dojo can run for minutes. */
     private val RESCAN_TIMEOUT_MINUTES = 10L
 
+    /**
+     * Floor for the connect, read and call timeouts of [importXpub] and
+     * [importAddress]. The ordinary client gives a call 60s, which a first
+     * import on a busy Dojo can exceed.
+     */
+    private val IMPORT_MIN_TIMEOUT_SECONDS = 120L
+
 
     init {
         try {
@@ -336,6 +343,17 @@ open class ApiService {
     }
 
 
+    /**
+     * `POST /xpub` with `type=restore`: Dojo's restore import. [segwit] is
+     * the derivation scheme Dojo expects, or null to leave the field out.
+     * An empty string is a value (BIP44), not an absence.
+     */
+    private fun restoreRequest(pubKey: String, segwit: String?): Request =
+        Request.Builder()
+            .url("${getAPIUrl()}/xpub")
+            .post(restoreFormBody(pubKey, segwit))
+            .build()
+
     suspend fun checkImportStatus(pubKey: String) = withContext(Dispatchers.IO) {
         val http = buildClient(excludeAuthenticator = true)
         val request = Request.Builder()
@@ -371,20 +389,8 @@ open class ApiService {
             segwitValue = "bip84"
 
         val http = buildClient(excludeAuthenticator = true)
-        http.newBuilder()
-            .connectTimeout(120, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .callTimeout(120, TimeUnit.SECONDS)
-
-        val formBody = FormBody.Builder()
-            .add("xpub", pubKey)
-            .add("segwit", segwitValue)
-            .add("type", "restore")
-            .build()
-        val request = Request.Builder()
-            .url("${getAPIUrl()}/xpub")
-            .post(formBody)
-            .build()
+            .withMinimumTimeouts(IMPORT_MIN_TIMEOUT_SECONDS)
+        val request = restoreRequest(pubKey, segwitValue)
 
         return callOn(http, request, maxBodyBytes = SafeJson.SMALL_BODY_MAX_BYTES)
     }
@@ -415,22 +421,14 @@ open class ApiService {
                 .callTimeout(RESCAN_TIMEOUT_MINUTES, TimeUnit.MINUTES)
                 .build()
 
-            val formBody = FormBody.Builder()
-                .add("xpub", pubKey)
-                .add("type", "restore")
-                .apply {
-                    // A loose address is tracked without a derivation scheme;
-                    // sending one would have Dojo treat it as an HD account.
-                    if (addressType != null && addressType != AddressTypes.ADDRESS) {
-                        add("segwit", dojoSegwitParam(pubKey, addressType))
-                    }
-                }
-                .build()
-
-            val request = Request.Builder()
-                .url("${getAPIUrl()}/xpub")
-                .post(formBody)
-                .build()
+            // A loose address is tracked without a derivation scheme;
+            // sending one would have Dojo treat it as an HD account.
+            val segwit = if (addressType != null && addressType != AddressTypes.ADDRESS) {
+                dojoSegwitParam(pubKey, addressType)
+            } else {
+                null
+            }
+            val request = restoreRequest(pubKey, segwit)
 
             callOn(rescanClient, request, maxBodyBytes = SafeJson.SMALL_BODY_MAX_BYTES)
         }
@@ -470,19 +468,8 @@ open class ApiService {
     suspend fun importAddress(pubKey: String): Response {
 
         val http = buildClient(excludeAuthenticator = true)
-        http.newBuilder()
-            .connectTimeout(120, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .callTimeout(120, TimeUnit.SECONDS)
-
-        val formBody = FormBody.Builder()
-            .add("xpub", pubKey)
-            .add("type", "restore")
-            .build()
-        val request = Request.Builder()
-            .url("${getAPIUrl()}/xpub")
-            .post(formBody)
-            .build()
+            .withMinimumTimeouts(IMPORT_MIN_TIMEOUT_SECONDS)
+        val request = restoreRequest(pubKey, segwit = null)
 
         return callOn(http, request)
     }
@@ -834,3 +821,31 @@ open class ApiService {
  */
 internal fun dojoTxsQuery(pubKey: String, page: Int, count: Int): String =
     "/txs?active=$pubKey&page=$page&count=$count"
+
+/**
+ * This client with each of its connect, read, write and call timeouts raised
+ * to at least [seconds].
+ *
+ * Only ever raises. A timeout of 0 means "no limit" to OkHttp and stays 0, and
+ * a timeout already above [seconds] stays as it is, so the Tor client's own
+ * ceilings (see [ApiService.buildClient]) are never replaced by a stricter one.
+ */
+internal fun OkHttpClient.withMinimumTimeouts(seconds: Long): OkHttpClient {
+    val floorMillis = TimeUnit.SECONDS.toMillis(seconds).toInt()
+    fun raised(current: Int): Long =
+        if (current in 1 until floorMillis) floorMillis.toLong() else current.toLong()
+    return newBuilder()
+        .connectTimeout(raised(connectTimeoutMillis), TimeUnit.MILLISECONDS)
+        .readTimeout(raised(readTimeoutMillis), TimeUnit.MILLISECONDS)
+        .writeTimeout(raised(writeTimeoutMillis), TimeUnit.MILLISECONDS)
+        .callTimeout(raised(callTimeoutMillis), TimeUnit.MILLISECONDS)
+        .build()
+}
+
+/** Form body of Dojo's restore import. A null [segwit] leaves the field out. */
+internal fun restoreFormBody(pubKey: String, segwit: String?): FormBody =
+    FormBody.Builder()
+        .add("xpub", pubKey)
+        .apply { if (segwit != null) add("segwit", segwit) }
+        .add("type", "restore")
+        .build()
