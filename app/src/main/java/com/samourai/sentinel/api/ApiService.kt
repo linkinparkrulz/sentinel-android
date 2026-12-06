@@ -13,7 +13,9 @@ import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.helpers.fromJSON
 import com.samourai.sentinel.tor.EnumTorState
 import com.samourai.sentinel.tor.SentinelTorManager
+import com.samourai.sentinel.ui.dojo.DojoImportStatus
 import com.samourai.sentinel.ui.dojo.DojoUtility
+import com.samourai.sentinel.ui.dojo.parseImportStatus
 import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.util.ImportLimits
 import com.samourai.sentinel.util.MaskedHttpLogger
@@ -354,6 +356,31 @@ open class ApiService {
             .post(restoreFormBody(pubKey, segwit))
             .build()
 
+    /**
+     * A client for [getImportStatus]. Build one per rescan and pass it to
+     * every poll, so the polls share a connection instead of opening a new
+     * one, and over Tor a new stream, each time.
+     */
+    fun importStatusClient(): OkHttpClient = buildClient()
+
+    /**
+     * Dojo's progress on importing [pubKey]: `GET /xpub/:xpub/import/status`,
+     * behind the ordinary pairing API key. The key is already known to this
+     * Dojo, so polling tells it nothing new.
+     *
+     * Throws as the other calls do (transport failure, [ApiNotConfigured]);
+     * an answer that arrives but cannot be read is [DojoImportStatus.Unknown].
+     */
+    suspend fun getImportStatus(client: OkHttpClient, pubKey: String): DojoImportStatus =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url("${getAPIUrl()}/xpub/${pubKey}/import/status")
+                .build()
+            callOn(client, request, maxBodyBytes = SafeJson.SMALL_BODY_MAX_BYTES).use {
+                parseImportStatus(it.code, it.body?.string())
+            }
+        }
+
     suspend fun checkImportStatus(pubKey: String) = withContext(Dispatchers.IO) {
         val http = buildClient(excludeAuthenticator = true)
         val request = Request.Builder()
@@ -442,8 +469,9 @@ open class ApiService {
      * rejects a locked account outright, so a mismatch here quietly turns a
      * rescan into a re-derivation under a different scheme.
      *
-     * Dojo lowercases the value and treats anything that is not "bip49" or
-     * "bip84" as BIP44, which is why BIP44 is sent as an empty string.
+     * Dojo lowercases the value, takes an absent or empty one as BIP44 and
+     * rejects anything other than "bip49" or "bip84" ("Invalid value for
+     * SegWit support type"), which is why BIP44 is sent as an empty string.
      */
     private fun dojoSegwitParam(pubKey: String, addressType: AddressTypes): String {
         val xpub = XPUB(pubKey)

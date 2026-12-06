@@ -474,6 +474,13 @@
     <string name="rescan_xpub_progress" translatable="false">Rescanning on the Dojo… this can take several minutes.</string>
     <string name="rescan_xpub_progress_multi" translatable="false">Rescanning %1$d of %2$d… this can take several minutes.</string>
     <string name="rescan_xpub_elapsed" translatable="false">Elapsed: %1$s</string>
+    <string name="rescan_xpub_hide" translatable="false">Hide</string>
+    <string name="rescan_xpub_progress_waiting" translatable="false">The Dojo is taking a while to answer, but it is still scanning. Sentinel is following its progress and will refresh the balance when it finishes.</string>
+    <string name="rescan_xpub_progress_joined" translatable="false">The Dojo is already rescanning this public key, so Sentinel is waiting for that scan rather than starting another.</string>
+    <string name="rescan_xpub_status_scanning" translatable="false">Transactions found so far: %1$d</string>
+    <string name="rescan_xpub_status_saving" translatable="false">Scan finished. The Dojo is saving what it found (transactions: %1$d).</string>
+    <string name="rescan_xpub_joined" translatable="false">%1$d already being rescanned by the Dojo - Sentinel waited for those scans rather than starting new ones.</string>
+    <string name="rescan_xpub_no_connection" translatable="false">Lost the connection to the Dojo, so %1$d public keys were not rescanned. Check that Tor is connected, then try again.</string>
     <string name="rescan_xpub_done" translatable="false">Rescan complete. Balances will refresh shortly.</string>
     <string name="rescan_xpub_done_partial" translatable="false">Rescanned %1$d of %2$d public keys.</string>
     <string name="rescan_xpub_still_running" translatable="false">The Dojo is still scanning. It carries on in the background - check the balance again in a few minutes.</string>

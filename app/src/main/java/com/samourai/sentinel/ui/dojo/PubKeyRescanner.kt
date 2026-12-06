@@ -5,19 +5,23 @@ import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.samourai.sentinel.R
 import com.samourai.sentinel.api.ApiService
+import com.samourai.sentinel.data.AddressTypes
 import com.samourai.sentinel.data.PubKeyModel
 import com.samourai.sentinel.data.repository.TransactionsRepository
 import com.samourai.sentinel.ui.utils.PrefsUtil
-import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.util.apiScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 import org.koin.java.KoinJavaComponent.inject
-import java.util.concurrent.atomic.AtomicInteger
 import timber.log.Timber
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * "Rescan Xpub" - asks the connected Dojo to re-run its restore import for a
@@ -34,6 +38,25 @@ object PubKeyRescanner {
 
     /** How often the elapsed time in the progress dialog is redrawn. */
     private const val ELAPSED_TICK_MILLIS = 1_000L
+
+    /** First look at the Dojo's progress. A quick rescan is over before this. */
+    private const val FIRST_STATUS_POLL_MILLIS = 5_000L
+
+    /**
+     * How often to ask the Dojo how far its scan has got. The answer is an
+     * in-memory lookup on the Dojo and the polls share one connection.
+     */
+    private const val STATUS_POLL_MILLIS = 10_000L
+
+    /**
+     * After the rescan request times out, or finds a scan of the key already
+     * running, how much longer to follow that scan before leaving it to run
+     * on its own.
+     */
+    private val FOLLOW_UP_MAX_MILLIS = TimeUnit.MINUTES.toMillis(20)
+
+    /** Unreadable status answers in a row before giving up on following. */
+    private const val MAX_UNREADABLE_STATUS = 3
 
     private val apiService: ApiService by inject(ApiService::class.java)
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
@@ -94,75 +117,140 @@ object PubKeyRescanner {
         skipped: Int,
         skippedWait: Long
     ) {
+        val startedAt = System.currentTimeMillis()
         val progress = MaterialAlertDialogBuilder(activity)
             .setTitle(activity.getString(R.string.rescan_xpub_title))
-            .setMessage(progressMessage(activity, 1, keys.size, 0L))
+            .setMessage(progressMessage(activity, ProgressView(1, keys.size), 0L))
             .setCancelable(false)
+            // Hiding only closes the dialog. The work carries on and the
+            // summary still appears when it ends.
+            .setNegativeButton(activity.getString(R.string.rescan_xpub_hide), null)
             .show()
 
         // apiScope, not the activity scope: the Dojo keeps scanning regardless,
         // so cancelling on rotation would only discard the result.
         apiScope.launch {
-            var succeeded = 0
-            var stillRunning = 0
-            val failures = mutableListOf<String>()
-
-            // The Dojo reports no progress, so the one thing that can be shown
-            // honestly is that the request is still alive and for how long.
-            val startedAt = System.currentTimeMillis()
-            val position = AtomicInteger(1)
+            val tally = Tally()
+            val view = AtomicReference(ProgressView(1, keys.size))
             val ticker = launch {
                 while (isActive) {
                     setProgress(
                         activity,
                         progress,
-                        progressMessage(
-                            activity, position.get(), keys.size,
-                            System.currentTimeMillis() - startedAt
-                        )
+                        progressMessage(activity, view.get(), System.currentTimeMillis() - startedAt)
                     )
                     delay(ELAPSED_TICK_MILLIS)
                 }
             }
 
             try {
-                keys.forEachIndexed { index, key ->
-                    position.set(index + 1)
-                    try {
-                        val response = apiService.rescanPubKey(key.pubKey, key.type)
-                        val body = response.body?.string()
-                        if (response.isSuccessful && body != null &&
-                            SafeJson.parseObject(body).optString("status") == "ok"
-                        ) {
-                            succeeded++
-                            startCooldown(key)
-                        } else {
-                            failures += "${key.label}: ${dojoErrorOf(response.code, body)}"
+                // One client for every status poll of this rescan, so the
+                // polls reuse a connection. Null when no client can be built
+                // (Tor not ready); the rescan request then fails on its own.
+                val statusClient = try {
+                    apiService.importStatusClient()
+                } catch (e: Exception) {
+                    null
+                } catch (e: ApiService.ApiNotConfigured) {
+                    null
+                }
+
+                for ((index, key) in keys.withIndex()) {
+                    view.set(ProgressView(index + 1, keys.size))
+                    // A loose address has no import for Dojo to report on.
+                    val canFollow = statusClient != null && key.type != AddressTypes.ADDRESS
+                    val readStatus: suspend () -> DojoImportStatus =
+                        { readImportStatus(statusClient, key) }
+
+                    // Dojo reports no progress on the rescan request itself,
+                    // only on the status route, so ask that while we wait.
+                    val poller = if (canFollow) launch {
+                        delay(FIRST_STATUS_POLL_MILLIS)
+                        while (isActive) {
+                            val status = readStatus()
+                            view.set(view.get().copy(dojo = status))
+                            delay(STATUS_POLL_MILLIS)
+                        }
+                    } else null
+
+                    val answer: RescanAnswer? = try {
+                        apiService.rescanPubKey(key.pubKey, key.type).use {
+                            classifyRescanAnswer(it.isSuccessful, it.code, it.body?.string())
                         }
                     } catch (e: java.io.InterruptedIOException) {
-                        // Covers OkHttp's callTimeout and socket timeouts alike. The
-                        // Dojo carries on after we stop waiting, so this is "check
-                        // back later", not a failure.
-                        stillRunning++
-                        // The scan is running on the node whether or not we waited
-                        // for it, so this is exactly the case the cooldown exists
-                        // for - asking again now would queue a second scan of the
-                        // same key.
-                        startCooldown(key)
+                        // Covers OkHttp's callTimeout and socket timeouts alike.
+                        // Dojo carries on after we stop waiting.
+                        null
+                    } catch (e: ApiService.ApiNotConfigured) {
+                        // No client can be built: Tor is not ready, or the Dojo
+                        // was unpaired. Every later key would fail the same way.
+                        tally.notReached = keys.size - index
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         Timber.e(e, "Rescan failed for ${key.label}")
-                        failures += "${key.label}: ${e.message ?: e.toString()}"
+                        RescanAnswer.Rejected(e.message ?: e.toString())
+                    } finally {
+                        // Join, not just cancel: the poller runs on another
+                        // thread and could otherwise write its view after the
+                        // one set below.
+                        poller?.cancelAndJoin()
+                    }
+
+                    when (answer) {
+                        RescanAnswer.Done -> {
+                            tally.succeeded++
+                            startCooldown(key)
+                        }
+                        is RescanAnswer.Rejected ->
+                            tally.failures += "${key.label}: ${answer.reason}"
+                        RescanAnswer.AlreadyRunning, null -> {
+                            // Timed out, or a scan of this key was already
+                            // running. Either way the Dojo is scanning it now,
+                            // which is exactly the case the cooldown exists for.
+                            startCooldown(key)
+                            val joined = answer == RescanAnswer.AlreadyRunning
+                            view.set(
+                                view.get().copy(
+                                    waiting = if (joined) Waiting.JOINED else Waiting.AFTER_TIMEOUT
+                                )
+                            )
+                            val outcome = if (canFollow) {
+                                waitForImportToFinish(
+                                    fetchStatus = readStatus,
+                                    onStatus = { status -> view.set(view.get().copy(dojo = status)) },
+                                    pollMillis = STATUS_POLL_MILLIS,
+                                    maxWaitMillis = FOLLOW_UP_MAX_MILLIS,
+                                    maxUnreadable = MAX_UNREADABLE_STATUS,
+                                    now = System::currentTimeMillis,
+                                    sleep = { delay(it) },
+                                )
+                            } else {
+                                ImportWait.UNREADABLE
+                            }
+                            if (outcome == ImportWait.FINISHED) {
+                                tally.succeeded++
+                                if (joined) tally.joined++
+                            } else {
+                                tally.stillRunning++
+                            }
+                        }
                     }
                 }
 
                 // Still inside the ticker's scope: refreshing over Tor can take
                 // a while too, and a frozen clock would look like a hang.
-                if (succeeded > 0) {
+                if (tally.succeeded > 0) {
                     collectionIds.forEach { id ->
                         try {
                             transactionsRepository.fetchFromServer(id)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Timber.e(e, "Could not refresh collection $id after rescan")
+                        } catch (e: ApiService.ApiNotConfigured) {
+                            Timber.e("Could not refresh collection $id after rescan: no endpoint")
                         }
                     }
                 }
@@ -175,15 +263,28 @@ object PubKeyRescanner {
                 progress.dismiss()
                 MaterialAlertDialogBuilder(activity)
                     .setTitle(activity.getString(R.string.rescan_xpub_title))
-                    .setMessage(
-                        summary(
-                            activity, keys.size, succeeded, stillRunning, failures,
-                            skipped, skippedWait
-                        )
-                    )
+                    .setMessage(summary(activity, keys.size, tally, skipped, skippedWait))
                     .setPositiveButton(activity.getString(R.string.ok)) { d, _ -> d.dismiss() }
                     .show()
             }
+        }
+    }
+
+    /**
+     * Dojo's progress on [key], or [DojoImportStatus.Unknown] when it cannot
+     * be had. Never throws except for cancellation, so a poll that fails
+     * cannot end the rescan it is reporting on.
+     */
+    private suspend fun readImportStatus(client: OkHttpClient?, key: PubKeyModel): DojoImportStatus {
+        if (client == null) return DojoImportStatus.Unknown
+        return try {
+            apiService.getImportStatus(client, key.pubKey)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DojoImportStatus.Unknown
+        } catch (e: ApiService.ApiNotConfigured) {
+            DojoImportStatus.Unknown
         }
     }
 
@@ -205,12 +306,46 @@ object PubKeyRescanner {
 
     private fun progressMessage(
         activity: AppCompatActivity,
-        current: Int,
-        total: Int,
+        view: ProgressView,
         elapsedMillis: Long
-    ): String =
-        progressText(activity, current, total) + "\n\n" +
-            activity.getString(R.string.rescan_xpub_elapsed, formatElapsed(elapsedMillis))
+    ): String {
+        val lines = mutableListOf(
+            when (view.waiting) {
+                Waiting.NO -> progressText(activity, view.current, view.total)
+                Waiting.AFTER_TIMEOUT -> activity.getString(R.string.rescan_xpub_progress_waiting)
+                Waiting.JOINED -> activity.getString(R.string.rescan_xpub_progress_joined)
+            }
+        )
+        when (val dojo = view.dojo) {
+            is DojoImportStatus.Scanning ->
+                lines += activity.getString(R.string.rescan_xpub_status_scanning, dojo.found)
+            is DojoImportStatus.Saving ->
+                lines += activity.getString(R.string.rescan_xpub_status_saving, dojo.found)
+            else -> Unit
+        }
+        lines += activity.getString(R.string.rescan_xpub_elapsed, formatElapsed(elapsedMillis))
+        return lines.joinToString("\n\n")
+    }
+
+    /** Why the dialog is waiting, when it is no longer the rescan request itself. */
+    private enum class Waiting { NO, AFTER_TIMEOUT, JOINED }
+
+    /** What the progress dialog shows. [dojo] is the latest status poll, if any. */
+    private data class ProgressView(
+        val current: Int,
+        val total: Int,
+        val waiting: Waiting = Waiting.NO,
+        val dojo: DojoImportStatus? = null,
+    )
+
+    /** Results of one rescan run. Only ever touched by the run's own coroutine. */
+    private class Tally {
+        var succeeded = 0
+        var joined = 0
+        var stillRunning = 0
+        var notReached = 0
+        val failures = mutableListOf<String>()
+    }
 
     /**
      * Marks [key] as rescanned.
@@ -258,24 +393,28 @@ object PubKeyRescanner {
     private fun summary(
         activity: AppCompatActivity,
         total: Int,
-        succeeded: Int,
-        stillRunning: Int,
-        failures: List<String>,
+        tally: Tally,
         skipped: Int,
         skippedWait: Long
     ): String {
         val lines = mutableListOf<String>()
-        if (succeeded > 0) {
-            lines += if (succeeded == total)
+        if (tally.succeeded > 0) {
+            lines += if (tally.succeeded == total)
                 activity.getString(R.string.rescan_xpub_done)
             else
-                activity.getString(R.string.rescan_xpub_done_partial, succeeded, total)
+                activity.getString(R.string.rescan_xpub_done_partial, tally.succeeded, total)
         }
-        if (stillRunning > 0) {
+        if (tally.joined > 0) {
+            lines += activity.getString(R.string.rescan_xpub_joined, tally.joined)
+        }
+        if (tally.stillRunning > 0) {
             lines += activity.getString(R.string.rescan_xpub_still_running)
         }
-        if (failures.isNotEmpty()) {
-            lines += activity.getString(R.string.rescan_xpub_failed, failures.joinToString("\n"))
+        if (tally.failures.isNotEmpty()) {
+            lines += activity.getString(R.string.rescan_xpub_failed, tally.failures.joinToString("\n"))
+        }
+        if (tally.notReached > 0) {
+            lines += activity.getString(R.string.rescan_xpub_no_connection, tally.notReached)
         }
         if (skipped > 0) {
             lines += activity.getString(
@@ -283,16 +422,6 @@ object PubKeyRescanner {
             )
         }
         return lines.joinToString("\n\n")
-    }
-
-    /** Dojo reports failures as `{"status":"error","error":"..."}`. */
-    private fun dojoErrorOf(code: Int, body: String?): String {
-        if (body.isNullOrBlank()) return "HTTP $code"
-        return try {
-            SafeJson.parseObject(body).optString("error").ifBlank { "HTTP $code" }
-        } catch (e: Exception) {
-            "HTTP $code"
-        }
     }
 
     private fun info(activity: AppCompatActivity, message: String) {
