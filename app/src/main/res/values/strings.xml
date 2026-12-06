@@ -473,6 +473,7 @@
     <string name="rescan_xpub_continue" translatable="false">Continue</string>
     <string name="rescan_xpub_progress" translatable="false">Rescanning on the Dojo… this can take several minutes.</string>
     <string name="rescan_xpub_progress_multi" translatable="false">Rescanning %1$d of %2$d… this can take several minutes.</string>
+    <string name="rescan_xpub_elapsed" translatable="false">Elapsed: %1$s</string>
     <string name="rescan_xpub_done" translatable="false">Rescan complete. Balances will refresh shortly.</string>
     <string name="rescan_xpub_done_partial" translatable="false">Rescanned %1$d of %2$d public keys.</string>
     <string name="rescan_xpub_still_running" translatable="false">The Dojo is still scanning. It carries on in the background - check the balance again in a few minutes.</string>

@@ -11,9 +11,12 @@ import com.samourai.sentinel.ui.utils.PrefsUtil
 import com.samourai.sentinel.helpers.SafeJson
 import com.samourai.sentinel.util.apiScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.koin.java.KoinJavaComponent.inject
+import java.util.concurrent.atomic.AtomicInteger
 import timber.log.Timber
 
 /**
@@ -28,6 +31,9 @@ import timber.log.Timber
  * the Dojo has never tracked and rescans one it already knows.
  */
 object PubKeyRescanner {
+
+    /** How often the elapsed time in the progress dialog is redrawn. */
+    private const val ELAPSED_TICK_MILLIS = 1_000L
 
     private val apiService: ApiService by inject(ApiService::class.java)
     private val prefsUtil: PrefsUtil by inject(PrefsUtil::class.java)
@@ -90,7 +96,7 @@ object PubKeyRescanner {
     ) {
         val progress = MaterialAlertDialogBuilder(activity)
             .setTitle(activity.getString(R.string.rescan_xpub_title))
-            .setMessage(progressText(activity, 1, keys.size))
+            .setMessage(progressMessage(activity, 1, keys.size, 0L))
             .setCancelable(false)
             .show()
 
@@ -101,43 +107,67 @@ object PubKeyRescanner {
             var stillRunning = 0
             val failures = mutableListOf<String>()
 
-            keys.forEachIndexed { index, key ->
-                setProgress(activity, progress, progressText(activity, index + 1, keys.size))
-                try {
-                    val response = apiService.rescanPubKey(key.pubKey, key.type)
-                    val body = response.body?.string()
-                    if (response.isSuccessful && body != null &&
-                        SafeJson.parseObject(body).optString("status") == "ok"
-                    ) {
-                        succeeded++
-                        startCooldown(key)
-                    } else {
-                        failures += "${key.label}: ${dojoErrorOf(response.code, body)}"
-                    }
-                } catch (e: java.io.InterruptedIOException) {
-                    // Covers OkHttp's callTimeout and socket timeouts alike. The
-                    // Dojo carries on after we stop waiting, so this is "check
-                    // back later", not a failure.
-                    stillRunning++
-                    // The scan is running on the node whether or not we waited
-                    // for it, so this is exactly the case the cooldown exists
-                    // for - asking again now would queue a second scan of the
-                    // same key.
-                    startCooldown(key)
-                } catch (e: Exception) {
-                    Timber.e(e, "Rescan failed for ${key.label}")
-                    failures += "${key.label}: ${e.message ?: e.toString()}"
+            // The Dojo reports no progress, so the one thing that can be shown
+            // honestly is that the request is still alive and for how long.
+            val startedAt = System.currentTimeMillis()
+            val position = AtomicInteger(1)
+            val ticker = launch {
+                while (isActive) {
+                    setProgress(
+                        activity,
+                        progress,
+                        progressMessage(
+                            activity, position.get(), keys.size,
+                            System.currentTimeMillis() - startedAt
+                        )
+                    )
+                    delay(ELAPSED_TICK_MILLIS)
                 }
             }
 
-            if (succeeded > 0) {
-                collectionIds.forEach { id ->
+            try {
+                keys.forEachIndexed { index, key ->
+                    position.set(index + 1)
                     try {
-                        transactionsRepository.fetchFromServer(id)
+                        val response = apiService.rescanPubKey(key.pubKey, key.type)
+                        val body = response.body?.string()
+                        if (response.isSuccessful && body != null &&
+                            SafeJson.parseObject(body).optString("status") == "ok"
+                        ) {
+                            succeeded++
+                            startCooldown(key)
+                        } else {
+                            failures += "${key.label}: ${dojoErrorOf(response.code, body)}"
+                        }
+                    } catch (e: java.io.InterruptedIOException) {
+                        // Covers OkHttp's callTimeout and socket timeouts alike. The
+                        // Dojo carries on after we stop waiting, so this is "check
+                        // back later", not a failure.
+                        stillRunning++
+                        // The scan is running on the node whether or not we waited
+                        // for it, so this is exactly the case the cooldown exists
+                        // for - asking again now would queue a second scan of the
+                        // same key.
+                        startCooldown(key)
                     } catch (e: Exception) {
-                        Timber.e(e, "Could not refresh collection $id after rescan")
+                        Timber.e(e, "Rescan failed for ${key.label}")
+                        failures += "${key.label}: ${e.message ?: e.toString()}"
                     }
                 }
+
+                // Still inside the ticker's scope: refreshing over Tor can take
+                // a while too, and a frozen clock would look like a hang.
+                if (succeeded > 0) {
+                    collectionIds.forEach { id ->
+                        try {
+                            transactionsRepository.fetchFromServer(id)
+                        } catch (e: Exception) {
+                            Timber.e(e, "Could not refresh collection $id after rescan")
+                        }
+                    }
+                }
+            } finally {
+                ticker.cancel()
             }
 
             withContext(Dispatchers.Main) {
@@ -172,6 +202,15 @@ object PubKeyRescanner {
             activity.getString(R.string.rescan_xpub_progress)
         else
             activity.getString(R.string.rescan_xpub_progress_multi, current, total)
+
+    private fun progressMessage(
+        activity: AppCompatActivity,
+        current: Int,
+        total: Int,
+        elapsedMillis: Long
+    ): String =
+        progressText(activity, current, total) + "\n\n" +
+            activity.getString(R.string.rescan_xpub_elapsed, formatElapsed(elapsedMillis))
 
     /**
      * Marks [key] as rescanned.
@@ -263,4 +302,15 @@ object PubKeyRescanner {
             .setPositiveButton(activity.getString(R.string.ok)) { d, _ -> d.dismiss() }
             .show()
     }
+}
+
+/**
+ * "m:ss" for a wait of [millis], e.g. "0:07" or "12:30". A rescan is cut off at
+ * ten minutes, so an hours field is never needed; a longer wait just keeps
+ * counting minutes. A negative value (a clock that moved backwards) reads as
+ * zero.
+ */
+internal fun formatElapsed(millis: Long): String {
+    val totalSeconds = (millis.coerceAtLeast(0L)) / 1_000L
+    return "%d:%02d".format(totalSeconds / 60, totalSeconds % 60)
 }
